@@ -153,5 +153,20 @@ class PostViewModel {
         }
         posts[index].isLikeByMe.toggle()
     }
+    
+    func deletePost(post: Post) async throws {
+        guard let url = URL(string: "http://localhost:8080/post/\(post.id)") else { return }
+        
+        _ = try await apiClient.send { token in
+            var request = URLRequest(url: url)
+            request.httpMethod = "DELETE"
+            request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+            return request
+        }
+        
+        guard let index = posts.firstIndex(where: { $0.id == post.id }) else { return }
+
+        posts.remove(at: index)
+    }
         
     }

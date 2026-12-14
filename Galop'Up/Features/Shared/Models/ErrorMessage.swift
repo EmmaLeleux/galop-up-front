@@ -11,7 +11,7 @@ struct ErrorResponse: Codable, Equatable {
     
     static let translationsError: [String: String] = [
             "EMAIL_ALREADY_EXISTS": "Cet email est déjà utilisé.",
-            "INVALID_CREDENTIALS": "Mot de passe invalide.",
+            "INVALID_CREDENTIALS": "Email ou mot de passe invalide.",
             "EMAIL_INVALID": "Email invalide.",
             "USERNAME_ALREADY_EXISTS": "Ce nom d'utilisateur est déjà utilisé.",
             "USER_NOT_FOUND": "Cet utilisateur n'existe pas.",
@@ -39,7 +39,8 @@ struct ErrorResponse: Codable, Equatable {
             "LIMIT_QUIZ_REACHED": "Vous avez atteint le nombre maximum de question pour ce quiz.",
             "QUIZ_ALREADY_FINISHED": "Le quiz auquel vous essayez de répondre est terminé ou abandonné.",
             "QUIZ_NOT_CONCERNED": "Il n'est possible d'utiliser cette action qu'avec les quiz contre la montre.",
-            "TIMING_NOT_REACHED": "Il reste du temps avant la fin du quiz"
+            "TIMING_NOT_REACHED": "Il reste du temps avant la fin du quiz",
+            "POST_NOT_FOUND": "La publication que vous avez sélectionnée n'existe plus.",
             
         ]
         

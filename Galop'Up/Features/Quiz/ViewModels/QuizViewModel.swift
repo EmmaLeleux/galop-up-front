@@ -18,18 +18,15 @@ class QuizSessionViewModel {
     private var finishRequested = false
     var isCorrect:Bool?
     
-    
     init(apiClient: APIClient) {
         self.apiClient = apiClient
     }
-    
     
     func updateDeadline(session: QuizSession) {
         if let remaining = session.remainingSeconds {
             deadline = Date().addingTimeInterval(remaining)
         }
     }
-    
     
     func createQuizSession(quizSession: CreateQuizSession) async throws {
         finishRequested = false

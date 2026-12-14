@@ -110,10 +110,16 @@ struct OnePostView: View {
                 .foregroundStyle(.customBrown)
             }
             if onePostVM.isMenuOpen{
+                let isMe = post.author.id == authVM.currentUser?.id
+                
                 Button(action:{
-                    
+                    if isMe{
+                        Task{
+                            try await postVM.deletePost(post: post)
+                        }
+                    }
                 }, label: {
-                    Text("Signaler")
+                    Text(isMe ? "Supprimer" : "Signaler")
                         .font(.custom("Nunito", size: 12))
                         .foregroundStyle(Color.customBrown)
                         .padding(.horizontal, 15)

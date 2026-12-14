@@ -27,3 +27,6 @@ struct AnswerView: View {
     }
 }
 
+#Preview {
+    AnswerView(answer: Answer(id: UUID(), description: "le galop"))
+}

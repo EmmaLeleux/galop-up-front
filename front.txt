@@ -1,0 +1,2300 @@
+//
+//  UserInfoToUpdate.swift
+//  Galop'Up
+//
+//  Created by Emma on 08/06/2026.
+//
+
+import Foundation
+
+struct UserInfoToUpdate: Codable{
+    var username: String?
+    var picture: Data?
+    var pictureInBase: UUID?
+    var level: LevelGalopUserEnum?
+}
+//
+//  GoogleFunctions.swift
+//  Galop'Up
+//
+//  Created by Emma on 07/04/2026.
+//
+
+import SwiftUI
+import GoogleSignIn
+
+struct GoogleFunctions{
+    func handleSignInButton(authVM: AuthViewModel) {
+        guard let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene else {
+            print("There is no active window scene")
+            return
+        }
+        
+        guard
+            let rootViewController = windowScene.keyWindow?.rootViewController
+        else {
+            print("There is no key window or root view controller")
+            return
+        }
+        
+        GIDSignIn.sharedInstance.signIn(
+            withPresenting: rootViewController
+        ) { signInResult, error in
+            guard let result = signInResult else {
+                print("Error signing in: \(error?.localizedDescription ?? "No error description")")
+                return
+            }
+            Task{
+                try await authVM.loginWithGoogle(googleToken: result.user.idToken?.tokenString ?? "")
+            }
+        }
+    }
+}
+
+
+//
+//  AuthViewModel.swift
+//  Galop'Up
+//
+//  Created by Emma on 20/05/2026.
+//
+
+import Foundation
+import Observation
+import KeychainAccess
+
+@Observable
+@MainActor
+class AuthViewModel {
+    private let apiClient: APIClient
+    private let tokenStore: TokenStore
+    
+    var currentUser: User?
+    var errorMessage: String?
+    var isAuthenticated: Bool { currentUser != nil }
+    var isCheckingSession = true
+    
+    init(apiClient: APIClient, tokenStore: TokenStore) {
+        self.apiClient = apiClient
+        self.tokenStore = tokenStore
+        
+        Task { [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: .sessionExpired) {
+                self?.currentUser = nil
+            }
+        }
+        
+        Task { [weak self] in
+            await self?.restoreSessionIfNeeded()
+        }
+    }
+    
+    private func restoreSessionIfNeeded() async {
+        guard await tokenStore.accessToken != nil else {
+            isCheckingSession = false
+            return
+        }
+        do {
+            try await fetchUser()
+        } catch {
+            print(error)
+        }
+        isCheckingSession = false
+    }
+    
+    
+    func fetchUser() async throws {
+        guard let url = URL(string: "http://localhost:8080/user/me") else {
+            print("Wrong URL")
+            return
+        }
+        
+        let data = try await apiClient.send { token in
+            var request = URLRequest(url: url)
+            request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+            return request
+        }
+        
+        
+        currentUser = try JSONDecoder().decode(User.self, from: data)
+    }
+    
+    private func handleAuthResponse(_ data: Data) async throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(LoginResponse.self, from: data)
+        
+        await tokenStore.setTokens(access: decoded.accessToken, refresh: decoded.refreshToken)
+        errorMessage = nil
+        
+        try await fetchUser()
+    }
+    
+    
+    
+    func register(email: String, password: String, confirmPassword: String) async throws {
+        guard let url = URL(string: "http://localhost:8080/auth/register") else {
+            print("Wrong URL")
+            return
+        }
+        
+        guard !password.isEmpty && !confirmPassword.isEmpty && !email.isEmpty else {
+            errorMessage = "Veuillez renseigner tout les champs."
+            return
+        }
+        guard password == confirmPassword else {
+            errorMessage = "Les deux mot de passe ne correspondent pas."
+            return
+        }
+        guard email.contains("@"), email.contains(".") else {
+            errorMessage = "Veuillez entrer un email valide"
+            return
+        }
+        
+        let body = ["email": email, "password": password, "confirmPassword": confirmPassword]
+        
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        
+        try await authRequest(request)
+    }
+    
+    func login(email: String, password: String) async throws {
+        guard let url = URL(string: "http://localhost:8080/auth/login") else {
+            print("Wrong URL")
+            return
+        }
+        
+        let body = ["email": email, "password": password]
+        
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        
+        try await authRequest(request)
+    }
+    
+    func loginWithGoogle(googleToken: String) async throws {
+        guard let url = URL(string: "http://localhost:8080/auth/google") else {
+            print("Wrong URL")
+            return
+        }
+        
+        let body = ["token": googleToken]
+        
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        
+        try await authRequest(request)
+    }
+    
+    func logout() async throws{
+        guard let url = URL(string: "http://localhost:8080/auth/logout")
+        else {
+            print("mauvais url")
+            return
+        }
+        
+        let refreshToken = await tokenStore.refreshToken
+        
+        _ = try await apiClient.send { token in
+            var request = URLRequest(url: url)
+            request.httpMethod = "DELETE"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+            request.httpBody = try? JSONEncoder().encode(["refreshToken": refreshToken ?? ""])
+            return request
+        }
+        
+        currentUser = nil
+        await tokenStore.clear()
+    }
+    
+    
+    func updateUser(userInfos: UserInfoToUpdate) async throws {
+        guard let url = URL(string: "http://localhost:8080/user")
+        else {
+            print("mauvais url")
+            return
+        }
+        
+        
+        let boundary = UUID().uuidString
+        
+        let data = try await apiClient.send { token in
+            var request = URLRequest(url: url)
+            request.httpMethod = "PATCH"
+            request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+            request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+            request.httpBody = Self.buildMultipartBody(userInfos: userInfos, boundary: boundary)
+            
+            return request
+        }
+        
+        currentUser = try JSONDecoder().decode(User.self, from: data)
+    }
+    
+    private static func buildMultipartBody(userInfos: UserInfoToUpdate, boundary: String) -> Data {
+        var body = Data()
+        
+        func appendField(name: String, value: String) {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(value)\r\n".data(using: .utf8)!)
+        }
+        
+        if let username = userInfos.username {
+            appendField(name: "username", value: username)
+        }
+        
+        if let pictureInBase = userInfos.pictureInBase {
+            appendField(name: "pictureInBase", value: pictureInBase.uuidString)
+        }
+        
+        if let level = userInfos.level {
+            appendField(name: "level", value: "\(level.rawValue)")
+        }
+        
+        if let imageData = userInfos.picture {
+            let info = detectImageFileInfo(from: imageData)
+            
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"picture\"; filename=\"avatar.\(info.fileExtension)\"\r\n".data(using: .utf8)!)
+            body.append("Content-Type: \(info.mimeType)\r\n\r\n".data(using: .utf8)!)
+            body.append(imageData)
+            body.append("\r\n".data(using: .utf8)!)
+        }
+        
+        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
+        return body
+    }
+    
+    private func authRequest(_ request: URLRequest) async throws {
+        let (data, response) = try await URLSession.shared.data(for: request)
+        
+        guard let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            let error = (try? JSONDecoder().decode(ErrorResponse.self, from: data))
+            ?? ErrorResponse(reason: "UNKNOWN_ERROR")
+            errorMessage = error.localizedMessage
+            return
+        }
+        
+        try await handleAuthResponse(data)
+    }
+}
+
+
+
+//
+//  QuizViewModel.swift
+//  Galop'Up
+//
+//  Created by Emma on 29/09/2026.
+//
+
+import Foundation
+
+@Observable
+@MainActor
+class QuizSessionViewModel {
+    private let apiClient: APIClient
+    
+    var activeSession: QuizSession?
+    var currentQuestion: Question?
+    var deadline: Date?
+    private var finishRequested = false
+    var isCorrect:Bool?
+    
+    
+    init(apiClient: APIClient) {
+        self.apiClient = apiClient
+    }
+    
+    
+    func updateDeadline(session: QuizSession) {
+        if let remaining = session.remainingSeconds {
+            deadline = Date().addingTimeInterval(remaining)
+        }
+    }
+    
+    
+    func createQuizSession(quizSession: CreateQuizSession) async throws {
+        finishRequested = false
+
+        guard let url = URL(string: "http://localhost:8080/quiz-session") else {
+            print("Wrong URL")
+            return
+        }
+        let body = try JSONEncoder().encode(quizSession)
+        
+        let data = try await apiClient.send { token in
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+            request.httpBody = body
+            return request
+        }
+        
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let response = try decoder.decode(QuizSessionStart.self, from: data)
+        
+        activeSession = response.session
+        currentQuestion = response.question
+        updateDeadline(session: response.session)
+        
+    }
+    
+    func getHistoryQuizSession() async throws -> [QuizSessionHistory] {
+        guard let url = URL(string: "http://localhost:8080/quiz-session") else {
+            print("Wrong URL")
+            return []
+        }
+        
+        let data = try await apiClient.send { token in
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+            return request
+        }
+        
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let response = try decoder.decode([QuizSessionHistory].self, from: data)
+        
+        return response
+    }
+    
+    func updateQuizSession(answer: Answer) async throws -> QuizSessionStart{
+        guard let url = URL(string: "http://localhost:8080/quiz-session") else {
+            throw URLError(.badServerResponse)
+        }
+        
+        let nbGoodAnswer = activeSession?.nbGoodAnswer ?? 0
+        
+        let body = try JSONEncoder().encode(answer)
+        
+        let data = try await apiClient.send { token in
+            var request = URLRequest(url: url)
+            request.httpMethod = "PATCH"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+            request.httpBody = body
+            return request
+        }
+        
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let response = try decoder.decode(QuizSessionStart.self, from: data)
+        
+        updateDeadline(session: response.session)
+        isCorrect = response.session.nbGoodAnswer == nbGoodAnswer + 1
+        
+        return response
+    }
+    
+    func changeQuestion(quizSession: QuizSessionStart) {
+        activeSession = quizSession.session
+        currentQuestion = quizSession.question
+    }
+    
+    func sendStopRequest() async throws {
+        guard let url = URL(string: "http://localhost:8080/quiz-session/stop") else {
+            print("Wrong URL")
+            return
+        }
+        
+        let _ = try await apiClient.send { token in
+            var request = URLRequest(url: url)
+            request.httpMethod = "PATCH"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+            return request
+        }
+        
+    }
+    
+    func stopQuizSession() async {
+        try? await sendStopRequest()
+        
+        activeSession = nil
+        currentQuestion = nil
+        deadline = nil
+    }
+    
+    func sendFinishRequest() async throws -> QuizSessionStart?{
+        guard let url = URL(string: "http://localhost:8080/quiz-session/finish") else {
+            print("Wrong URL")
+            return nil
+        }
+        
+        let data = try await apiClient.send ({ token in
+            var request = URLRequest(url: url)
+            request.httpMethod = "PATCH"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+            return request
+        }, showGlobalError: false)
+        
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let response = try decoder.decode(QuizSessionStart.self, from: data)
+        
+        return response
+        
+    }
+    
+    func finishQuizSession() async {
+        guard !finishRequested else { return }
+        finishRequested = true
+        
+        for _ in 1...3 {
+            if let quiz = try? await sendFinishRequest() {
+                activeSession = quiz.session
+                currentQuestion = nil
+                deadline = nil
+                return
+            }
+            try? await Task.sleep(for: .seconds(1))
+        }
+        
+        
+    }
+}
+//
+//  OneAnswerViewModel.swift
+//  Galop'Up
+//
+//  Created by Emma on 29/10/2026.
+//
+
+import Foundation
+import SwiftUI
+
+@Observable
+class PlayQuizViewModel{
+    
+    var selectedAnswer: Answer? = nil
+    var openPopup: Bool = false
+    var isRevealing: Bool = false
+    
+    func getProgressQuizClassique(nbQuestions: Int ) -> CGFloat{
+        if nbQuestions == 0 {
+            return 0
+        }
+        
+        else if nbQuestions >= 20{
+            return 1
+        }
+        else {
+            return CGFloat(nbQuestions) / 20
+        }
+    }
+    
+    func getNbLifes(nbQuestions: Int, nbCorrectAnswers: Int) -> Int{
+        
+        if nbQuestions == 0 {
+            return 3
+        }
+        else if nbCorrectAnswers == nbQuestions{
+            return 3
+        }
+        else {
+            let nbWrongAnswer = nbQuestions - nbCorrectAnswers
+            
+            return max(0, 3 - nbWrongAnswer)
+            
+        }
+    }
+    
+    func fillAnswerColor(answer: Answer, isCorrect: Bool?) -> Color {
+        let isSelected = selectedAnswer == answer
+
+        guard isRevealing else {
+            return isSelected ? .orangeButton.opacity(0.6) : .customWhite
+        }
+        if let isCorrect = isCorrect, isSelected{
+            return isCorrect ? .customGreen : .customRed
+        }
+        return .customWhite
+    }
+    
+    
+}
+//
+//  QuizSessionStart.swift
+//  Galop'Up
+//
+//  Created by Emma on 28/10/2026.
+//
+
+import Foundation
+
+struct QuizSessionStart: Codable {
+    let session: QuizSession
+    let question: Question?
+    
+}
+//
+//  QuizSessionHistory.swift
+//  Galop'Up
+//
+//  Created by Emma on 14/11/2026.
+//
+
+import Foundation
+
+struct QuizSessionHistory: Codable, Identifiable, Hashable {
+    var id: UUID
+    var difficulty: QuizSessionDifficultyEnum
+    var niveauGalop: LevelGalopLessonQuizEnum?
+    var createdAt: Date
+    var chrono: Double?
+    var nbQuestion: Int
+    var nbGoodAnswer: Int
+    var quiz: TypeQuizEnum
+    
+}
+//
+//  QuizSessionDifficultyEnum.swift
+//  Galop'Up
+//
+//  Created by Emma on 27/10/2026.
+//
+
+import SwiftUI
+enum QuizSessionDifficultyEnum: String, Codable, CaseIterable{
+    case DEFINIE = "Définie"
+    case CROISSANTE = "Croissante"
+    case ALEATOIRE = "Aleatoire"
+    case TUTO = "Tuto"
+    
+    var image : ImageResource {
+        switch self {
+        case .CROISSANTE:
+            return .galopinHeureux
+        case .ALEATOIRE:
+            return .galopinHeureux
+        case .DEFINIE:
+            return .galopinHeureux
+        case .TUTO:
+            return .galopinHeureux
+        }
+    }
+    
+    var description: String {
+        switch self {
+        case .CROISSANTE:
+            return "Tu démarres au Galop 1, puis chaque progrès te fait grimper d'un niveau. Jusqu'où iras-tu ?"
+        case .ALEATOIRE:
+            return "Les questions de tous les niveaux se mélangent. À toi de t'adapter !"
+        case .DEFINIE:
+            return "Tu choisis le Galop que tu veux réviser : toutes les questions seront de ce niveau."
+        case .TUTO:
+            return "Découvre le fonctionnement de l'application pas à pas, sans pression."
+        }
+    }
+}
+//
+//  StatusQuizEnum.swift
+//  Galop'Up
+//
+//  Created by Emma on 30/10/2026.
+//
+
+enum StatusQuizSessionEnum: String, Codable{
+    case EN_COURS = "En cours"
+    case TERMINE = "Terminé"
+    case ABANDONE = "Abandonné"
+}
+//
+//  TypeQuestionEnum.swift
+//  Galop'Up
+//
+//  Created by Emma on 28/10/2026.
+//
+
+enum TypeQuestionEnum: String, Codable{
+    case QCM = "QCM"
+    case REPONSE_MULTIPLE = "Réponse Multiple"
+    case TEXT = "Text"
+}
+//
+//  TypeQuizEnum.swift
+//  Galop'Up
+//
+//  Created by Emma on 29/09/2026.
+//
+
+import SwiftUI
+
+enum TypeQuizEnum: String, CaseIterable, Codable {
+    case CLASSIQUE = "Classique"
+    case CONTRE_LA_MONTRE = "Contre la montre"
+    case SURVIE = "Survie"
+    
+    var image : ImageResource {
+        switch self {
+        case .CLASSIQUE:
+            return .galopinHeureux
+        case .CONTRE_LA_MONTRE:
+            return .galopinHeureux
+        case .SURVIE:
+            return .galopinHeureux
+        }
+    }
+    
+    var description: String {
+        switch self {
+        case .CLASSIQUE:
+            return "Tu réponds à une série de 20 questions et tu essaies d'obtenir un maximum de bonnes réponses. Pas de temps imparti."
+        case .CONTRE_LA_MONTRE:
+            return "Tu as 60 secondes pour répondre à un maximum de questions !"
+        case .SURVIE:
+            return "Tu démarres avec 3 vies : chaque erreur t'en fait perdre une. Tiens le plus longtemps possible !"
+        }
+    }
+}
+//
+//  StatusQuestionEnum.swift
+//  Galop'Up
+//
+//  Created by Emma on 28/10/2026.
+//
+
+enum StatusQuestionEnum: String, Codable{
+    case EN_ATTENTE = "En attente"
+    case VALIDE = "Valide"
+    case A_CORRRIGER = "A corriger"
+}
+//
+//  Question.swift
+//  Galop'Up
+//
+//  Created by Emma on 28/10/2026.
+//
+
+import Foundation
+
+struct Question: Codable, Identifiable {
+    let id : UUID
+    let question: String
+    let type: TypeQuestionEnum
+    let difficulty: LevelGalopLessonQuizEnum
+    let status: StatusQuestionEnum
+    let theme: ThemeQuestion
+    let user: UserPublic
+    let picture: Picture?
+    let answers: [Answer]
+    
+}
+
+//
+//  CreateQuizSession.swift
+//  Galop'Up
+//
+//  Created by Emma on 28/10/2026.
+//
+
+struct CreateQuizSession: Codable{
+    let quiz: TypeQuizEnum
+    let difficulty: QuizSessionDifficultyEnum
+    let niveauGalop: LevelGalopLessonQuizEnum?
+    
+    init(quiz: TypeQuizEnum, difficulty: QuizSessionDifficultyEnum, niveauGalop: LevelGalopLessonQuizEnum? = nil) {
+            self.quiz = quiz
+            self.difficulty = difficulty
+            self.niveauGalop = niveauGalop
+        }
+}
+//
+//  Quiz.swift
+//  Galop'Up
+//
+//  Created by Emma on 28/09/2026.
+//
+
+import Foundation
+
+struct QuizSession: Codable, Identifiable {
+    let id : UUID
+    let difficulty: QuizSessionDifficultyEnum
+    let niveauGalop: LevelGalopLessonQuizEnum?
+    let createdAt: Date
+    let chrono: Double?
+    let status: StatusQuizSessionEnum
+    let nbQuestion: Int
+    let nbGoodAnswer: Int
+    let remainingSeconds: Double?
+    let quiz: TypeQuizEnum
+    let user: UserPublic
+    
+}
+
+//
+//  ThemeQuestionResponseDTO.swift
+//  Galop'Up
+//
+//  Created by Emma on 28/10/2026.
+//
+
+import Foundation
+
+struct ThemeQuestion: Codable, Identifiable {
+    let id : UUID
+    let name: String
+    
+}
+//
+//  Answer.swift
+//  Galop'Up
+//
+//  Created by Emma on 28/10/2026.
+//
+
+
+import Foundation
+
+struct Answer: Codable, Identifiable, Hashable {
+    let id : UUID
+    let description: String
+    
+}
+//
+//  StopQuizPopUp.swift
+//  Galop'Up
+//
+//  Created by Emma on 03/11/2026.
+//
+
+import SwiftUI
+
+struct StopQuizPopUp: View {
+    @Binding var playQuizVM: PlayQuizViewModel
+    @Environment(QuizSessionViewModel.self) var quizVM
+    
+    
+    var body: some View {
+        ZStack{
+            Color.darkBrown.opacity(0.5)
+                .ignoresSafeArea()
+            
+            VStack(spacing: 30){
+                Text("Souhaitez-vous quitter le quiz en cours ? Votre progression sera perdue.")
+                    .font(.custom("Lato-Bold", size: 20))
+                    .foregroundStyle(.customBrown)
+                
+                HStack{
+                    Spacer()
+                    
+                    Button(action: {
+                        playQuizVM.openPopup.toggle()
+                    }, label: {
+                        Text("Reprendre")
+                            .font(.custom("Nunito", size: 15))
+                            .foregroundStyle(.customBrown)
+                            .CustomButton()
+                    })
+                    
+                    Spacer()
+                    
+                    Button(action: {
+                        Task{
+                            await quizVM.stopQuizSession()
+                        }
+                    }, label: {
+                        Text("Quitter")
+                            .font(.custom("Nunito", size: 15))
+                            .foregroundStyle(.customWhite)
+                            .CustomButton(backgroundColor: .customGrey)
+                    })
+                    Spacer()
+                }
+            }
+            .padding()
+            .background(RoundedRectangle(cornerRadius: 20).fill(.orangeBackground))
+            .padding()
+        }
+    }
+}
+
+
+//
+//  StopQuizButton.swift
+//  Galop'Up
+//
+//  Created by Emma on 03/11/2026.
+//
+
+import SwiftUI
+
+struct StopQuizButton: View {
+    @Binding var playQuizVM: PlayQuizViewModel
+    var body: some View {
+        Button(action: {
+            playQuizVM.openPopup.toggle()
+        }, label: {
+            Image(.plus)
+                .foregroundStyle(.darkBrown)
+                .rotationEffect(Angle(degrees: 45))
+                .padding(10)
+        })
+    }
+}
+
+//
+//  ErrorClass.swift
+//  Galop'Up
+//
+//  Created by Emma on 30/09/2026.
+//
+
+import Foundation
+@Observable
+@MainActor
+class ErrorViewModel {
+    var currentError: ErrorResponse?
+ 
+    func show(error: ErrorResponse) {
+        currentError = error
+ 
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            if self?.currentError?.reason == error.reason {
+                self?.currentError = nil
+            }
+        }
+    }
+ 
+    func dismiss() {
+        currentError = nil
+    }
+}
+//
+//  ApiClient.swift
+//  Galop'Up
+//
+//  Created by Emma on 23/07/2026.
+//
+
+import Foundation
+
+struct APIClient {
+    let tokenStore: TokenStore
+    let errorViewModel: ErrorViewModel
+    
+    func send(_ makeRequest: @escaping (String?) -> URLRequest,
+              showGlobalError: Bool = true) async throws -> Data {
+        let currentToken = await tokenStore.accessToken
+        let request = makeRequest(currentToken)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        
+        guard let http = response as? HTTPURLResponse else {
+            return data
+        }
+        
+        if http.statusCode == 401 {
+            let newToken = try await tokenStore.refreshAccessToken()
+            let retryRequest = makeRequest(newToken)
+            let (retryData, retryResponse) = try await URLSession.shared.data(for: retryRequest)
+            
+            guard let retryHttp = retryResponse as? HTTPURLResponse, retryHttp.statusCode != 401 else {
+                throw AuthError.refreshFailed
+            }
+            try await validate(retryHttp, data: retryData, showGlobalError: showGlobalError)
+            return retryData
+        }
+        
+        try await validate(http, data: data, showGlobalError: showGlobalError)
+        return data
+    }
+    
+    private func validate(_ http: HTTPURLResponse, data: Data, showGlobalError: Bool) async throws {
+        guard !(200...299).contains(http.statusCode) else { return }
+        
+        let errorResponse = (try? JSONDecoder().decode(ErrorResponse.self, from: data))
+        ?? ErrorResponse(reason: "UNKNOWN_ERROR")
+        
+        if showGlobalError {
+            errorViewModel.show(error: errorResponse)
+        }
+        
+        throw URLError(.badServerResponse)
+    }
+    
+}
+//
+//  TokenStorage.swift
+//  Galop'Up
+//
+//  Created by Emma on 22/07/2026.
+//
+
+import KeychainAccess
+import Foundation
+
+
+
+actor TokenStore {
+    private let keychain = Keychain(service: "emma.Galop-Up")
+    private(set) var accessToken: String?
+    private(set) var refreshToken: String?
+    
+    init() {
+        accessToken = try? keychain.get("authToken")
+        refreshToken = try? keychain.get("refreshToken")
+    }
+    
+    func setTokens(access: String, refresh: String) {
+        accessToken = access
+        refreshToken = refresh
+        try? keychain.set(access, key: "authToken")
+        try? keychain.set(refresh, key: "refreshToken")
+    }
+    
+    func clear() {
+        accessToken = nil
+        refreshToken = nil
+        try? keychain.remove("authToken")
+        try? keychain.remove("refreshToken")
+    }
+    
+    private var refreshTask: Task<String, Error>?
+    
+    func refreshAccessToken() async throws -> String {
+        if let existing = refreshTask {
+            return try await existing.value
+        }
+        
+        let task = Task<String, Error> {
+            guard let refreshToken else {
+                throw AuthError.noRefreshToken
+            }
+            
+            guard let url = URL(string: "http://localhost:8080/auth/refresh-token") else {
+                throw URLError(.badURL)
+            }
+            
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let body = ["refreshToken": refreshToken]
+            request.httpBody = try JSONEncoder().encode(body)
+            
+            let (data, response) = try await URLSession.shared.data(for: request)
+            
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                throw AuthError.refreshFailed
+            }
+            
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let decoded = try decoder.decode(LoginResponse.self, from: data)
+            
+            self.setTokens(access: decoded.accessToken, refresh: decoded.refreshToken)
+            return decoded.accessToken
+        }
+        
+        refreshTask = task
+        defer { refreshTask = nil }
+        
+        do {
+            return try await task.value
+        } catch {
+            NotificationCenter.default.post(name: .sessionExpired, object: nil)
+            clear()
+            throw error
+        }
+    }
+}
+
+extension Notification.Name {
+    nonisolated static let sessionExpired = Notification.Name("sessionExpired")
+}
+//
+//  PictureViewModel.swift
+//  Galop'Up
+//
+//  Created by Emma on 12/08/2026.
+//
+
+import Foundation
+
+@Observable
+@MainActor
+class PictureViewModel {
+    private let apiClient: APIClient
+    
+    var defaultPictures: [Picture] = []
+    
+    init(apiClient: APIClient) {
+        self.apiClient = apiClient
+    }
+    
+    
+    func fetchPictureDefault() async throws {
+        guard let url = URL(string: "http://localhost:8080/picture") else {
+            print("Wrong URL")
+            return
+        }
+       
+        let data = try await apiClient.send { token in
+                    var request = URLRequest(url: url)
+                    request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+                    return request
+                }
+                defaultPictures = try JSONDecoder().decode([Picture].self, from: data)
+    }
+    
+}
+//
+//  DateExtension.swift
+//  Galop'Up
+//
+//  Created by Emma on 31/08/2026.
+//
+
+import Foundation
+
+extension Date {
+    var relativeDisplayString: String {
+        let now = Date()
+        let seconds = now.timeIntervalSince(self)
+        
+        if seconds < 60 {
+            return "maintenant"
+        }
+        
+        if seconds < 3600 {
+            let minutes = Int(seconds / 60)
+            return "il y a \(minutes) min"
+        }
+        
+        let calendar = Calendar.current
+        
+        if calendar.isDateInToday(self) {
+            let hours = Int(seconds / 3600)
+            return hours == 1 ? "il y a 1 heure" : "il y a \(hours) heures"
+        }
+        
+        if calendar.isDateInYesterday(self) {
+            return "hier"
+        }
+        
+        if let daysAgo = calendar.dateComponents([.day], from: self, to: now).day, daysAgo < 7 {
+            return "il y a \(daysAgo) jours"
+        }
+        
+        let formatter = DateFormatter()
+        formatter.dateFormat = "dd/MM/yy"
+        formatter.locale = Locale(identifier: "fr_FR")
+        return formatter.string(from: self)
+    }
+}
+//
+//  AuthErrorEnum.swift
+//  Galop'Up
+//
+//  Created by Emma on 22/07/2026.
+//
+
+enum AuthError: Error {
+    case noRefreshToken
+    case refreshFailed
+}
+//
+//  LevelGalopUserEnum.swift
+//  Galop'Up
+//
+//  Created by Emma on 21/05/2026.
+//
+
+import SwiftUI
+
+enum LevelGalopUserEnum: String, CaseIterable, Codable {
+    case GALOP1 = "Galop 1"
+    case GALOP2 = "Galop 2"
+    case GALOP3 = "Galop 3"
+    case GALOP4 = "Galop 4"
+    case GALOP5 = "Galop 5"
+    case GALOP6 = "Galop 6"
+    case GALOP7 = "Galop 7"
+    
+    var image : ImageResource {
+        switch self {
+        case .GALOP1:
+            return .galopinHeureux
+        case .GALOP2:
+            return .galopinHeureux
+        case .GALOP3:
+            return .galopinHeureux
+        case .GALOP4:
+            return .galopinHeureux
+        case .GALOP5:
+            return .galopinHeureux
+        case .GALOP6:
+            return .galopinHeureux
+        case .GALOP7:
+            return .galopinHeureux
+        }
+    }
+    
+    var numberGalop: Int {
+        Int(rawValue.split(separator: " ")[1]) ?? 0
+    }
+}
+//
+//  UserRoleEnum.swift
+//  Galop'Up
+//
+//  Created by Emma on 21/05/2026.
+//
+
+import SwiftUI
+
+enum UserRoleEnum: String, CaseIterable, Codable {
+    case USER = "USER"
+    case ADMIN = "ADMIN"
+    
+}
+//
+//  LevelGalopQuizEnum.swift
+//  Galop'Up
+//
+//  Created by Emma on 29/09/2026.
+//
+
+import SwiftUI
+enum LevelGalopLessonQuizEnum: String, Codable, CaseIterable{
+    case GALOP1 = "Galop 1"
+    case GALOP2 = "Galop 2"
+    case GALOP3 = "Galop 3"
+    case GALOP4 = "Galop 4"
+    case GALOP5 = "Galop 5"
+    case GALOP6 = "Galop 6"
+    case GALOP7 = "Galop 7"
+    case CULTURE = "Culture"
+    
+    var image : ImageResource {
+        switch self {
+        case .GALOP1:
+            return .galopinHeureux
+        case .GALOP2:
+            return .galopinHeureux
+        case .GALOP3:
+            return .galopinHeureux
+        case .GALOP4:
+            return .galopinHeureux
+        case .GALOP5:
+            return .galopinHeureux
+        case .GALOP6:
+            return .galopinHeureux
+        case .GALOP7:
+            return .galopinHeureux
+        case .CULTURE:
+            return .galopinHeureux
+        }
+    }
+}
+//
+//  MascotteSize.swift
+//  Galop'Up
+//
+//  Created by Emma on 07/06/2026.
+//
+
+import SwiftUI
+
+extension View {
+    @ViewBuilder
+    func mascotteSize(
+    ) -> some View {
+
+            self
+            .scaledToFit()
+            .frame(height: 184)
+    }
+}
+//
+//  CustomButtonComponent.swift
+//  Galop'Up
+//
+//  Created by Emma on 27/05/2026.
+//
+
+import SwiftUI
+
+extension View {
+    
+    
+    @ViewBuilder
+    func CustomButton(fontColor: Color = .customWhite,
+                      backgroundColor: Color = .orangeButton,
+                      width: CGFloat? = .infinity
+    ) -> some View {
+        
+        self
+            .padding(.vertical, 8)
+            .padding(.horizontal, 16)
+            .font(.custom("Lato-Bold", size: 14))
+            .frame(maxWidth: width)
+            .foregroundStyle(fontColor)
+            .background(backgroundColor)
+            .clipShape(Capsule())
+    }
+}
+//
+//  CustomTextFieldComponent.swift
+//  Galop'Up
+//
+//  Created by Emma on 27/05/2026.
+//
+
+import SwiftUI
+
+struct CustomTextFieldComponent: View {
+    @Binding var text: String
+    var placehorder: String
+    var isSecured: Bool = false
+    @FocusState.Binding var isFocused: Bool
+    var body: some View {
+        
+        Group{
+            if isSecured{
+                SecureField(placehorder, text: $text)
+            }
+            
+            else{
+                TextField(placehorder, text: $text)
+            }
+        }
+        .focused($isFocused)
+        .frame(height: 17)
+        .padding(.vertical, 12)
+        .padding(.horizontal, 20)
+        .font(.custom("Lato-Regular", size: 12))
+        .background(.white)
+        .onSubmit {
+            isFocused.toggle()
+        }
+        .foregroundStyle(.customBrown)
+        .autocorrectionDisabled()
+        .autocapitalization(.none)
+        .clipShape(Capsule())
+        .overlay(
+            Capsule()
+                .stroke(Color(.darkBrown), lineWidth: 1)
+        )
+        
+           
+    }
+}
+//
+//  Picture.swift
+//  Galop'Up
+//
+//  Created by Emma on 03/08/2026.
+//
+
+import Foundation
+
+struct Picture : Codable, Identifiable, Hashable {
+    let id: UUID
+    let key: String
+    let name: String
+    let url: String
+    let order: Int?
+    let isDefault: Bool
+}
+//
+//  FileInfo.swift
+//  Galop'Up
+//
+//  Created by Emma on 15/08/2026.
+//
+
+import UniformTypeIdentifiers
+import ImageIO
+
+struct ImageFileInfo {
+    let fileExtension: String
+    let mimeType: String
+}
+
+func detectImageFileInfo(from data: Data) -> ImageFileInfo {
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let utiString = CGImageSourceGetType(source) as String?,
+          let utType = UTType(utiString) else {
+        return ImageFileInfo(fileExtension: "jpg", mimeType: "image/jpeg")
+    }
+
+    return ImageFileInfo(
+        fileExtension: utType.preferredFilenameExtension ?? "jpg",
+        mimeType: utType.preferredMIMEType ?? "image/jpeg"
+    )
+}
+//
+//  UserPublic.swift
+//  Galop'Up
+//
+//  Created by Emma on 18/10/2026.
+//
+
+import Foundation
+
+struct UserPublic: Codable, Identifiable {
+    let id : UUID
+    let username : String?
+    let picture: Picture?
+}
+//
+//  User.swift
+//  Galop'Up
+//
+//  Created by Emma on 21/05/2026.
+//
+
+import Foundation
+
+struct User: Codable, Identifiable {
+    let id : UUID
+    let username : String?
+    let email: String
+    let age: Int?
+    let googleId: String?
+    let appleId: String?
+    let level: LevelGalopUserEnum?
+    let picture: Picture?
+    let role: UserRoleEnum
+    let isBanned: Bool
+    let deletedAt: Date?
+}
+//
+//  LoginResponse.swift
+//  Galop'Up
+//
+//  Created by Emma on 21/05/2026.
+//
+
+import Foundation
+
+nonisolated struct LoginResponse: Codable {
+    let accessTokenExpiration: Date
+    let accessToken: String
+    let refreshToken: String
+}
+//
+//  Post.swift
+//  Galop'Up
+//
+//  Created by Emma on 31/08/2026.
+//
+
+import Foundation
+
+struct Post: Codable, Identifiable {
+    let id : UUID
+    let title : String
+    let content: String
+    let pictures: [Picture]
+    let author: UserPublic
+    let createdAt: Date
+    var nbLikes: Int
+    var isLikeByMe: Bool
+    
+}
+
+
+//
+//  ErrorMessage.swift
+//  Galop'Up
+//
+//  Created by Emma on 28/05/2026.
+//
+
+import Foundation
+struct ErrorResponse: Codable, Equatable {
+    let reason: String
+    
+    static let translationsError: [String: String] = [
+            "EMAIL_ALREADY_EXISTS": "Cet email est déjà utilisé.",
+            "INVALID_CREDENTIALS": "Mot de passe invalide.",
+            "EMAIL_INVALID": "Email invalide.",
+            "USERNAME_ALREADY_EXISTS": "Ce nom d'utilisateur est déjà utilisé.",
+            "USER_NOT_FOUND": "Cet utilisateur n'existe pas.",
+            "INVALID_TOKEN": "Le token est invalide ou a expiré. Veuillez vous reconnecter.",
+            "PASSWORD_MISSING": "Le mot de passe est manquant.",
+            "NOT_STRONG_ENOUGH": "Le mot de passe doit contenir au moins 8 caractères, 1 chiffre et 1 caractère spécial.",
+            "PASSWORDS_NOT_CHECKED": "Les mots de passe ne correspondent pas.",
+            "NO_GOOGLE_BODY": "Le corps de la demande Google est vide. Veuillez réessayer.",
+            "INVALID_MEDIA":"Les formats de fichiers acceptés sont uniquement JPEG, PNG et WebP.",
+            "INVALID_CONTENT_TYPE":"Le fichier que vous avez envoyé n'est pas une image.",
+            "ERROR_UPLOADING_PICTURE":"Une erreur est survenue pendant l'enregistrement de l'image. Veuillez réessayer.",
+            "POST_NOT_CREATED":"Une erreur est survenue lors de la création de votre publication. Veuillez réessayer.",
+            "CANNOT_UPDATE_BOTH_PICTURE_AND_PICTURE_IN_BASE": "Vous ne devez choisir qu'une seule image pour votre photo de profil.",
+            "TOO_MANY_POST_PICTURES": "Vous ne pouvez pas ajouter plus de 4 images à votre publication.",
+            "NOT_ENOUGH_PERMISSION": "Vous n'avez pas la permission de réaliser cette action.",
+            "ANSWER_EMPTY": "Vous ne pouvez pas créer de question sans réponse.",
+            "QUESTION_NOT_CREATED": "Une erreur est survenue, veuillez réessayer",
+            "NUMBER_OF_ANSWER_NOT_VALID": "Vous n'avez pas sélectionné le nombre de réponse requis pour ce type de quiz",
+            "AT_LEAST_ONE_ANSWER_MUST_BE_TRUE": "Il n'est pas possible de créer de question qui n'a pas de bonne réponse.",
+            "TOO_MUCH_GOOD_ANSWER": "Vous avez sélectionné trop de bonnes réponses.",
+            "POST_TITLE_OR_CONTENT_EMPTY": "Vous devez fournir un titre et du contenu pour votre publication.",
+            "NO_QUESTION_AVAILABLE": "Aucune question n'a été trouvée.",
+            "SESSION_NOT_FOUND": "Vous n'avez pas de quiz en cours",
+            "ANSWER_NOT_FOUND": "La réponse que vous avez renseignée n'existe pas",
+            "LIMIT_QUIZ_REACHED": "Vous avez atteint le nombre maximum de question pour ce quiz.",
+            "QUIZ_ALREADY_FINISHED": "Le quiz auquel vous essayez de répondre est terminé ou abandonné.",
+            "QUIZ_NOT_CONCERNED": "Il n'est possible d'utiliser cette action qu'avec les quiz contre la montre.",
+            "TIMING_NOT_REACHED": "Il reste du temps avant la fin du quiz",
+            "POST_NOT_FOUND": "La publication que vous avez sélectionnée n'existe plus.",
+            
+        ]
+        
+        var localizedMessage: String {
+            let listError = reason.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+                    let translated = listError.map { ErrorResponse.translationsError[$0] ?? $0 }
+                    return translated.joined(separator: "\n")
+        }
+}
+//
+//  CreatePostViewModel.swift
+//  Galop'Up
+//
+//  Created by Emma on 21/09/2026.
+//
+
+import Foundation
+import SwiftUI
+import PhotosUI
+
+@Observable
+class CreatePostViewModel{
+    var title: String = ""
+    var content: String = ""
+    var postPictureItem: [PhotosPickerItem] = []
+    var postPictureData: [Data] = []
+    var listImage: [UIImage] = []
+}
+//
+//  PostViewModel.swift
+//  Galop'Up
+//
+//  Created by Emma on 31/08/2026.
+//
+
+import Foundation
+
+@Observable
+@MainActor
+class PostViewModel {
+    private let apiClient: APIClient
+    
+    var posts: [Post] = []
+    var isLoading = false
+    var canLoadMore = true
+    
+    private var cursor: String?
+    
+    init(apiClient: APIClient) {
+        self.apiClient = apiClient
+    }
+    
+    func fetchNextPage() async {
+        guard !isLoading, canLoadMore else { return }
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            let response = try await fetchPosts(cursor: cursor)
+            posts.append(contentsOf: response.posts)
+            cursor = response.nextCursor
+            canLoadMore = response.nextCursor != nil
+        } catch {
+            print("Erreur fetchNextPage : \(error)")
+        }
+    }
+    
+    func createPost(postInfo: CreatePostRequest) async throws{
+        guard let url = URL(string: "http://localhost:8080/post") else {
+            print("Wrong URL")
+            return
+        }
+        let boundary = UUID().uuidString
+
+                let data = try await apiClient.send { token in
+                    var request = URLRequest(url: url)
+                    request.httpMethod = "POST"
+                    request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+                    request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+                    request.httpBody = Self.buildCreatePostBody(
+                        title: postInfo.title,
+                        content: postInfo.content,
+                        pictures: postInfo.pictures,
+                        boundary: boundary
+                    )
+                    return request
+                }
+
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                _ = try decoder.decode(Post.self, from: data)
+
+                await refresh()
+            
+    }
+    
+    
+    private static func buildCreatePostBody(
+            title: String,
+            content: String,
+            pictures: [Data],
+            boundary: String
+        ) -> Data {
+            var body = Data()
+
+            func appendField(name: String, value: String) {
+                body.append("--\(boundary)\r\n".data(using: .utf8)!)
+                body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+                body.append("\(value)\r\n".data(using: .utf8)!)
+            }
+
+            appendField(name: "title", value: title)
+            appendField(name: "content", value: content)
+
+            for (index, imageData) in pictures.enumerated() {
+                let info = detectImageFileInfo(from: imageData)
+
+                body.append("--\(boundary)\r\n".data(using: .utf8)!)
+                body.append("Content-Disposition: form-data; name=\"pictures[\(index)]\"; filename=\"picture\(index).\(info.fileExtension)\"\r\n".data(using: .utf8)!)
+                body.append("Content-Type: \(info.mimeType)\r\n\r\n".data(using: .utf8)!)
+                body.append(imageData)
+                body.append("\r\n".data(using: .utf8)!)
+            }
+
+            body.append("--\(boundary)--\r\n".data(using: .utf8)!)
+            return body
+        }
+    
+    func refresh() async {
+        cursor = nil
+        canLoadMore = true
+        posts = []
+        await fetchNextPage()
+    }
+        
+    func fetchPosts(cursor: String?) async throws -> PaginatedPosts{
+            var urlString = "http://localhost:8080/post"
+            
+            if let cursor,
+                       let encodedCursor = cursor.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+                        urlString += "?cursor=\(encodedCursor)"
+                    }
+            
+            guard let url = URL(string: urlString) else {
+                print("Wrong URL")
+                return PaginatedPosts(posts: [], nextCursor: nil)
+                
+            }
+            
+            let data = try await apiClient.send { token in
+                var request = URLRequest(url: url)
+                request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+                return request
+            }
+            
+            
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            
+            return try decoder.decode(PaginatedPosts.self, from: data)
+           
+        }
+    
+    func likeOrDislike(post: Post, user: UserPublic) async throws {
+        let isLiking = post.isLikeByMe
+
+        guard let url = URL(string: "http://localhost:8080/post/\(post.id)/like") else { return }
+
+        let _ = try await apiClient.send { token in
+            var request = URLRequest(url: url)
+            request.httpMethod = isLiking ? "DELETE" : "POST"
+            request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+            return request
+        }
+        
+        guard let index = posts.firstIndex(where: { $0.id == post.id }) else { return }
+
+        if !isLiking {
+            posts[index].nbLikes += 1
+        } else {
+            posts[index].nbLikes -= 1
+        }
+        posts[index].isLikeByMe.toggle()
+    }
+    
+    func deletePost(post: Post) async throws {
+        guard let url = URL(string: "http://localhost:8080/post/\(post.id)") else { return }
+        
+        _ = try await apiClient.send { token in
+            var request = URLRequest(url: url)
+            request.httpMethod = "DELETE"
+            request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+            return request
+        }
+        
+        guard let index = posts.firstIndex(where: { $0.id == post.id }) else { return }
+
+        posts.remove(at: index)
+    }
+        
+    }
+//
+//  PostViewModel.swift
+//  Galop'Up
+//
+//  Created by Emma on 28/09/2026.
+//
+
+import Foundation
+import SwiftUI
+
+@Observable
+class OnePostViewModel{
+    var isMenuOpen: Bool
+    var isExpanded: Bool
+    
+    func isTruncated(post: Post) -> Bool {
+        post.content.count > 300
+    }
+    
+    func contentLineLimit(post: Post) -> Int? {
+        isExpanded ? nil : isTruncated(post: post) ? 7 : nil
+    }
+    
+    init(isMenuOpen: Bool = false, isExpanded: Bool = false) {
+        self.isMenuOpen = isMenuOpen
+        self.isExpanded = isExpanded
+    }
+    
+    
+}
+//
+//  CreatePostDTO.swift
+//  Galop'Up
+//
+//  Created by Emma on 21/09/2026.
+//
+
+import Foundation
+
+struct CreatePostRequest {
+    let title: String
+    let content: String
+    let pictures: [Data]
+}
+//
+//  PaginatedPost.swift
+//  Galop'Up
+//
+//  Created by Emma on 13/09/2026.
+//
+
+struct PaginatedPosts: Codable {
+    let posts: [Post]
+    let nextCursor: String?
+}
+//
+//  LessonViewModel.swift
+//  Galop'Up
+//
+//  Created by Emma on 22/11/2026.
+//
+
+import Foundation
+import MapKit
+
+@Observable
+@MainActor
+class LessonViewModel {
+    private let apiClient: APIClient
+    
+    var lessons: [Lesson] = []
+
+    
+    init(apiClient: APIClient) {
+        self.apiClient = apiClient
+    }
+        
+    func fetchLessons() async throws{
+        guard let url = URL(string: "http://localhost:8080/lesson") else {
+            print("Wrong URL")
+            return
+        }
+            
+            let data = try await apiClient.send { token in
+                var request = URLRequest(url: url)
+                request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+                return request
+            }
+            
+            
+            let decoder = JSONDecoder()
+            
+            lessons = try decoder.decode([Lesson].self, from: data)
+           
+        }
+
+        
+    }
+//
+//  Lesson.swift
+//  Galop'Up
+//
+//  Created by Emma on 22/11/2026.
+//
+
+import Foundation
+
+struct Lesson: Codable, Identifiable, Hashable {
+    let id : UUID
+    let name: String
+    let description: String
+    let level: LevelGalopLessonQuizEnum
+    let picture: Picture
+    let content: String
+    let isLikeByMe: Bool
+    
+}
+//
+//  EventViewModel.swift
+//  Galop'Up
+//
+//  Created by Emma on 07/11/2026.
+//
+
+
+import Foundation
+import MapKit
+
+@Observable
+@MainActor
+class EventViewModel {
+    private let apiClient: APIClient
+    
+    var events: [EventCustom] = []
+
+    
+    init(apiClient: APIClient) {
+        self.apiClient = apiClient
+    }
+    
+    func openDirections(to event: EventCustom) {
+        let location = CLLocation(latitude: event.latitude, longitude: event.longitude)
+        let item = MKMapItem(location: location, address: nil)
+        item.name = event.placeName
+        item.openInMaps(launchOptions: [MKLaunchOptionsDirectionsModeKey: MKLaunchOptionsDirectionsModeDriving])
+    }
+        
+    func fetchEvents() async throws{
+        guard let url = URL(string: "http://localhost:8080/event") else {
+            print("Wrong URL")
+            return
+        }
+            
+            let data = try await apiClient.send { token in
+                var request = URLRequest(url: url)
+                request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+                return request
+            }
+            
+            
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            
+            events = try decoder.decode([EventCustom].self, from: data)
+           
+        }
+    
+    func fetchLikesEvents() async throws{
+        guard let url = URL(string: "http://localhost:8080/event/like") else {
+            print("Wrong URL")
+            return
+        }
+            
+            let data = try await apiClient.send { token in
+                var request = URLRequest(url: url)
+                request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+                return request
+            }
+            
+            
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            
+            events = try decoder.decode([EventCustom].self, from: data)
+           
+        }
+    
+    func likeOrDislike(event: EventCustom, user: UserPublic) async throws {
+        let isLiking = event.isLikeByMe
+
+        guard let url = URL(string: "http://localhost:8080/event/\(event.id)/like") else { return }
+
+        let _ = try await apiClient.send { token in
+            var request = URLRequest(url: url)
+            request.httpMethod = isLiking ? "DELETE" : "POST"
+            request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+            return request
+        }
+        
+        guard let index = events.firstIndex(where: { $0.id == event.id }) else { return }
+
+        
+        events[index].isLikeByMe.toggle()
+    }
+        
+    }
+//
+//  EventCustom.swift
+//  Galop'Up
+//
+//  Created by Emma on 07/11/2026.
+//
+
+import Foundation
+
+struct EventCustom: Codable, Identifiable {
+    let id : UUID
+    let name: String
+    let description: String
+    let picture: Picture
+    let startDate: Date
+    let endDate: Date
+    let deadline: Date?
+    let placeName: String
+    let address: String
+    let latitude: Double
+    let longitude: Double
+    let price: Double?
+    let capacity: Int?
+    let levelMin: LevelGalopUserEnum?
+    let levelMax: LevelGalopUserEnum?
+    let equipment: String?
+    let typeEvent: TypeEvent
+    let author: UserPublic
+    var isLikeByMe: Bool
+    
+}
+//
+//  TypeEvent.swift
+//  Galop'Up
+//
+//  Created by Emma on 07/11/2026.
+//
+
+import Foundation
+
+struct TypeEvent: Codable, Identifiable {
+    let id : UUID
+    let name: String
+    
+}
+//
+//  OnBoardingPictureViewModel.swift
+//  Galop'Up
+//
+//  Created by Emma on 10/08/2026.
+//
+
+import Foundation
+import SwiftUI
+import PhotosUI
+
+@Observable
+class OnBoardingPictureViewModel{
+    var avatarDefaultImage: Picture?
+    var avatarImage: Image?
+    var avatarItem: PhotosPickerItem?
+    var avatarData: Data?
+}
+//
+//  OnBoardingViewModel.swift
+//  Galop'Up
+//
+//  Created by Emma on 03/06/2026.
+//
+
+import Foundation
+import SwiftUI
+
+@Observable
+class OnBoardingViewModel {
+    
+    var position: ScrollPosition = .init(idType: OnBoardingPageEnum.ID.self)
+    let pages = OnBoardingPageEnum.allCases
+    
+    
+    private func scrollToPage(_ page: OnBoardingPageEnum) {
+        withAnimation {
+            position.scrollTo(id: page.id)
+        }
+    }
+
+    func goToPageProfilPicture() { scrollToPage(.pageProfilPicture) }
+    func goToPageLevel() { scrollToPage(.pageLevel) }
+    func goToPageBeginnerLevel() { scrollToPage(.beginner)}
+    func goToPageLevelNotBeginner() { scrollToPage(.notBeginner)}
+    func goToChoiceLevel() { scrollToPage(.choiceLevel)}
+    
+    
+}
+//
+//  OnBoardingPageEnum.swift
+//  Galop'Up
+//
+//  Created by Emma on 03/06/2026.
+//
+
+enum OnBoardingPageEnum: String, Identifiable, CaseIterable {
+    case pageUsername
+    case pageProfilPicture
+    case pageLevel
+    case beginner
+    case notBeginner
+    case choiceLevel
+    
+
+    var id: String { rawValue }
+    static var first: Self = .pageUsername
+}
+//
+//  OnBoardingUsername.swift
+//  Galop'Up
+//
+//  Created by Emma on 07/06/2026.
+//
+
+import SwiftUI
+
+struct OnBoardingUsername: View {
+    @FocusState var isFocused
+    @State var username: String = ""
+    @Environment(AuthViewModel.self) var authVM
+
+    var onComplete: () -> Void
+    var body: some View {
+        VStack{
+            
+            ConversationComponentView(text: "Bienvenue ! Je suis Pixel, ton partenaire de révision. Comment on t'appelle aux écuries ?")
+            Image(.galopinHeureux)
+                .resizable()
+                .mascotteSize()
+                .padding(.bottom, 15)
+            
+            CustomTextFieldComponent(text: $username, placehorder: "Username", isFocused: $isFocused)
+                .padding(.vertical, 15)
+            
+            
+            if username != "" {
+                Button("Suivant") {
+                    Task{
+                        do{
+                            try await authVM.updateUser(userInfos: UserInfoToUpdate(username: username))
+                            onComplete()
+                        }
+                        catch{
+                            print(error)
+                        }
+                    }
+                    
+                }
+                .CustomButton()
+            }
+            else{
+                Button("Suivant") {
+                    
+                }
+                .CustomButton(backgroundColor: .gray)
+            }
+            
+        }
+        
+
+    }
+}
+
+//
+//  OnBoardingProfilPicture.swift
+//  Galop'Up
+//
+//  Created by Emma on 08/06/2026.
+//
+
+import SwiftUI
+import PhotosUI
+
+struct OnBoardingProfilPicture: View {
+    @State private var onBoardingPictureVM: OnBoardingPictureViewModel = OnBoardingPictureViewModel()
+    @Environment(AuthViewModel.self) var authVM
+    @Environment(PictureViewModel.self) var pictureVM
+    var onComplete: () -> Void
+    
+    var body: some View {
+        VStack{
+            ConversationComponentView(text: "Enchanté \(authVM.currentUser?.username ?? "") ! Et si tu choisissais une photo de profil pour commencer ?")
+            Image(.galopinHeureux)
+                .resizable()
+                .mascotteSize()
+                .padding(.bottom, 15)
+            
+            
+            Group{
+                
+                if let avatarImage =  onBoardingPictureVM.avatarImage{
+                    avatarImage
+                        .resizable()
+                    
+                }
+                
+                else if let avatarDefaultImage = onBoardingPictureVM.avatarDefaultImage{
+                    AsyncImage(url: URL(string: avatarDefaultImage.url)) { image in
+                        image
+                            .resizable()
+                            .scaledToFill()
+                            .clipShape(.circle)
+                        
+                    } placeholder: {
+                        ProgressView()
+                    }
+                }
+                else if let avatarUser = authVM.currentUser?.picture{
+                    AsyncImage(url: URL(string: avatarUser.url)) { image in
+                        image
+                            .resizable()
+                            .scaledToFill()
+                            .clipShape(.circle)
+                        
+                    } placeholder: {
+                        ProgressView()
+                    }
+                }
+                
+                else{
+                   
+                    Image(.profilPictureAnonyme)
+                    
+                        .resizable()
+                    
+                    
+                }
+            }
+            .scaledToFill()
+            .frame(width: 170, height: 170)
+            .clipShape(.circle)
+            
+            
+            
+            ScrollView(.horizontal){
+                HStack{
+                    
+                    
+                    
+                    
+                    
+                    
+                    
+                    PhotosPicker(selection: $onBoardingPictureVM.avatarItem, matching: .images){
+                        
+                        ZStack{
+                            
+                            if let avatarImage = onBoardingPictureVM.avatarImage{
+                                avatarImage
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 70, height: 70)
+                                    .overlay(.white.opacity(0.3))
+                                    .clipShape(.circle)
+                            }
+                            Image(.iconAppareilPhoto)
+                                .resizable()
+                                .padding(20)
+                                .scaledToFit()
+                            
+                            
+                            
+                        }
+                        .frame(width: 70, height: 70)
+                        .overlay(
+                            
+                            Circle()
+                                .stroke(lineWidth: 1).foregroundStyle(.darkBrown)
+                        )
+                        
+                    }
+                    
+                    Spacer()
+                    
+                    ForEach(pictureVM.defaultPictures){ picture in
+                        
+                        ZStack{
+                            
+                            Button(action:{
+                                if onBoardingPictureVM.avatarDefaultImage?.id == picture.id{
+                                    onBoardingPictureVM.avatarDefaultImage = nil
+                                }
+                                else{
+                                    onBoardingPictureVM.avatarDefaultImage = picture
+                                    onBoardingPictureVM.avatarImage = nil
+                                    onBoardingPictureVM.avatarItem = nil
+                                    onBoardingPictureVM.avatarData = nil
+                                }
+                            },
+                                   label:{
+                                AsyncImage(url: URL(string: picture.url)) { image in
+                                    image
+                                        .resizable()
+                                        .scaledToFill()
+                                        .overlay{
+                                            if onBoardingPictureVM.avatarDefaultImage?.key == picture.key {
+                                                Circle()
+                                                    .fill(Color.white.opacity(0.3))
+                                                    .stroke(.darkBrown, lineWidth: 2)
+                                            }
+                                            
+                                            
+                                        }
+                                        .clipShape(.circle)
+                                    
+                                } placeholder: {
+                                    ProgressView()
+                                }
+                            })
+                            
+                            if onBoardingPictureVM.avatarDefaultImage?.id == picture.id{
+                                VStack(alignment: .trailing){
+                                    
+                                    ZStack{
+                                        
+                                        Circle().fill(Color.darkBrown)
+                                        
+                                        Image(.check)
+                                            .resizable()
+                                            .padding(3)
+                                            .scaledToFit()
+                                    }
+                                    .frame(width: 17, height: 17)
+                                    .padding(EdgeInsets(top: 10, leading: 30, bottom: 0, trailing: 0))
+                                    
+                                    Spacer()
+                                }
+                                .frame(width: 70, height: 70)
+                                
+                            }
+                            
+                            
+                        }
+                        .frame(width: 70, height: 70)
+                        
+                        
+                        
+                    }
+                    
+                }
+                .padding()
+            }
+            
+            Button("Suivant") {
+                Task{
+                    do{
+                        
+                        try await authVM.updateUser(userInfos: UserInfoToUpdate( picture: onBoardingPictureVM.avatarData, pictureInBase: onBoardingPictureVM.avatarDefaultImage?.id))
+                        onComplete()
+                    }
+                    catch{
+                        print(error)
+                    }
+                }
+            }
+            .CustomButton()
+            
+            Button("Passer") {
+                onComplete()
+            }
+            .foregroundStyle(.customBrown)
+        }
+        .onAppear(){
+            Task{
+                try await pictureVM.fetchPictureDefault()
+            }
+        }
+        .onChange(of: onBoardingPictureVM.avatarItem) {
+            Task {
+                if let loaded = try? await onBoardingPictureVM.avatarItem?.loadTransferable(type: Data.self) {
+                    onBoardingPictureVM.avatarData = loaded
+                    
+                    if let uiImage = UIImage(data: loaded) {
+                        onBoardingPictureVM.avatarImage = Image(uiImage: uiImage)
+                    }
+                    onBoardingPictureVM.avatarDefaultImage = nil
+                } else {
+                    print("Failed")
+                }
+            }
+        }
+    }
+}
+
+
+//
+//  Galop_UpApp.swift
+//  Galop'Up
+//
+//  Created by Emma on 07/04/2026.
+//
+
+import SwiftUI
+
+@main
+struct Galop_UpApp: App {
+    let authVM: AuthViewModel
+    let pictureVM: PictureViewModel
+    let postVM: PostViewModel
+    let quizVM: QuizSessionViewModel
+    let errorVM: ErrorViewModel
+    let eventVM: EventViewModel
+    let lessonVM: LessonViewModel
+    
+    init() {
+        let tokenStore = TokenStore()
+        errorVM = ErrorViewModel()
+        let apiClient = APIClient(tokenStore: tokenStore, errorViewModel: errorVM)
+        authVM = AuthViewModel(apiClient: apiClient, tokenStore: tokenStore)
+        pictureVM = PictureViewModel(apiClient: apiClient)
+        postVM = PostViewModel(apiClient: apiClient)
+        quizVM = QuizSessionViewModel(apiClient: apiClient)
+        eventVM = EventViewModel(apiClient: apiClient)
+        lessonVM = LessonViewModel(apiClient: apiClient)
+    }
+    
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .environment(authVM)
+                .environment(pictureVM)
+                .environment(postVM)
+                .environment(quizVM)
+                .environment(errorVM)
+                .environment(eventVM)
+                .environment(lessonVM)
+                
+        }
+    }
+}

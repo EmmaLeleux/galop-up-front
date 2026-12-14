@@ -37,3 +37,6 @@ struct QuizChoiceComponentView: View {
     }
 }
 
+#Preview {
+    QuizChoiceComponentView(quiz: TypeQuizEnum.CLASSIQUE)
+}
